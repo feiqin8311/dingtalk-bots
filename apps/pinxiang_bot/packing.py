@@ -599,7 +599,7 @@ def _apply_borrow_from_integer(
     integer_parts: list[PackingRow],
     partials: list[_Partial],
 ) -> tuple[list[PackingRow], list[_Partial], list[PackingRow]]:
-    """余数/改箱毛重 <1kg：同 SKU 从整数原箱借 1 箱合并成一箱非原箱规。"""
+    """余数毛重 <1kg：从同仓同 SKU 的整数原箱借 1 箱合并。"""
     parts = list(integer_parts)
     left: list[_Partial] = []
     borrowed: list[PackingRow] = []
@@ -608,8 +608,12 @@ def _apply_borrow_from_integer(
         if p.weight >= MIN_BOX_WEIGHT_KG or p.source != "remainder":
             left.append(p)
             continue
-        # 找同 SKU 整数箱
-        idx = next((i for i, row in enumerate(parts) if row.sku == p.sku and row.box_count >= 1), None)
+        # 不允许把同一 SKU 在其他发货仓的整箱借过来。
+        idx = next(
+            (i for i, row in enumerate(parts)
+             if row.warehouse == p.warehouse and row.sku == p.sku and row.box_count >= 1),
+            None,
+        )
         if idx is None:
             left.append(p)
             continue
@@ -843,9 +847,8 @@ def _build_line_items(
         sku = _cell_str(_get(raw, detail_idx, "SKU"))
         if not sku:
             continue
-        wh = _cell_str(_get(raw, detail_idx, "发货仓库（单据）")) or _cell_str(
-            _get(raw, detail_idx, "发货仓库（单据明细）")
-        )
+        wh = _cell_str(_get(raw, detail_idx, "发货仓库（单据）"))
+        detail_wh = _cell_str(_get(raw, detail_idx, "发货仓库（单据明细）"))
         sn = _cell_str(_get(raw, detail_idx, "发货单号"))
         if wh:
             last_wh = wh
@@ -857,6 +860,7 @@ def _build_line_items(
             sn = last_sn
         detail_by_sn_sku[(sn, sku)] = {
             "warehouse": wh,
+            "detail_warehouse": detail_wh,
             "shipment_sn": sn,
             "msku": _cell_str(_get(raw, detail_idx, "MSKU")) or sku,
             "product_name": _cell_str(_get(raw, detail_idx, "品名")),
@@ -884,7 +888,8 @@ def _build_line_items(
             sn = last_sn
 
         detail = detail_by_sn_sku.get((sn, sku), {})
-        warehouse = wh or str(detail.get("warehouse") or "")
+        # 以发货单详情中的明细仓库为准；没有明细值时保留旧模板的取值顺序。
+        warehouse = detail.get("detail_warehouse") or wh or detail.get("warehouse")
         shipment_sn = sn or str(detail.get("shipment_sn") or "")
         msku = str(detail.get("msku") or sku)
         product_name = _cell_str(_get(raw, pack_idx, "品名")) or str(detail.get("product_name") or "")

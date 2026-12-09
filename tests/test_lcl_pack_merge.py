@@ -81,11 +81,25 @@ class LclPackMergeTest(unittest.TestCase):
             processor = PackingBoxProcessor(str(path), str(Path(tmp) / "out.xlsx"))
             loaded = processor._load_and_preprocess_data()
 
+            invoice["发货仓库（单据明细）"] = [" 良品仓 ", "杭州虚拟仓", None]
+            invoice["调出量"] = [1, 2, 3]
+            with pd.ExcelWriter(path) as writer:
+                invoice.to_excel(writer, sheet_name="发货单详情", index=False)
+                pack.to_excel(writer, sheet_name="装箱信息", index=False)
+            result = processor.process()
+
         sku_rows = loaded[loaded["SKU"].astype(str) == "801801"]
         self.assertEqual(len(sku_rows), 2)
         self.assertCountEqual(sku_rows["发货仓库（单据）"].tolist(), ["青山湖仓库", "良品仓"])
         self.assertCountEqual(sku_rows["发货数量"].tolist(), [120, 1000])
-
+        self.assertEqual(result.groupby("发货仓库（单据）")["发货数量"].sum().to_dict(), {
+            "良品仓": 1120,
+            "杭州虚拟仓": 240,
+        })
+        self.assertTrue(all(
+            row["小组名称"].startswith(f'{row["发货仓库（单据）"]}-')
+            for _, row in result.iterrows()
+        ))
     def test_collapse_keeps_same_sku_from_two_groups(self):
         expanded = pd.DataFrame(
             {

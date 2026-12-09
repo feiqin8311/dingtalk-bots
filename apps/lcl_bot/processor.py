@@ -1163,8 +1163,14 @@ class PackingBoxProcessor:
         # 读取发货单详情
         invoice_df = pd.read_excel(self.input_file_path, sheet_name="发货单详情")
         if "发货仓库（单据）" in invoice_df.columns:
-            # 合并单元格向下填充
+            # 兼容旧模板的单据级仓库（合并单元格）。
             invoice_df["发货仓库（单据）"] = invoice_df["发货仓库（单据）"].ffill()
+        if "发货仓库（单据明细）" in invoice_df.columns:
+            # 明细仓库只用于本行，不从上一条明细继承；保留既有结果表列名。
+            detail_warehouse = invoice_df["发货仓库（单据明细）"].astype("string").str.strip().replace("", pd.NA)
+            if "发货仓库（单据）" in invoice_df.columns:
+                detail_warehouse = detail_warehouse.fillna(invoice_df["发货仓库（单据）"].astype("string"))
+            invoice_df["发货仓库（单据）"] = detail_warehouse
         if "发货单号" in invoice_df.columns:
             invoice_df["发货单号"] = invoice_df["发货单号"].ffill()
         

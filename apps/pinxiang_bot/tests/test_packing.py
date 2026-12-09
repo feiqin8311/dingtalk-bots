@@ -167,6 +167,25 @@ class PackingLogicTests(unittest.TestCase):
             ],
         )
 
+    def test_detail_warehouse_overrides_document_and_packing_warehouses(self):
+        pack_rows = [
+            ["发货单号", "发货仓库（单据）", "SKU", "发货数量", "单箱数量", "箱子毛重（kg）"],
+            ["SP1", "装箱信息仓", "A", 5, 100, 10],
+            [None, None, "B", 5, 100, 10],
+            [None, None, "C", 5, 100, 10],
+        ]
+        detail_rows = [
+            ["发货单号", "发货仓库（单据）", "发货仓库（单据明细）", "SKU", "发货量", "调出量"],
+            ["SP1", "单据仓", " 良品仓 ", "A", 5, 1],
+            [None, None, "杭州虚拟仓", "B", 5, 2],
+            [None, None, None, "C", 5, 3],
+        ]
+        result = compute_packing(_build_line_items(pack_rows, detail_rows, {}))
+        self.assertEqual([(row.warehouse, row.qty) for row in result.rows], [
+            ("良品仓", 5), ("杭州虚拟仓", 5), ("装箱信息仓", 5),
+        ])
+        self.assertEqual(len({row.box_group_id for row in result.rows}), 3)
+
     def test_different_warehouse_not_combined(self):
         result = compute_packing(
             [
@@ -200,6 +219,17 @@ class PackingLogicTests(unittest.TestCase):
         by = {r.remark: r for r in result.rows}
         self.assertEqual(by["原箱-整数部分"].box_count, 1)
         self.assertEqual(by["借箱合并"].qty, 101)
+
+    def test_borrow_stays_in_warehouse_when_sku_is_shared(self):
+        result = compute_packing([
+            _item(shipment_sn="SP1", warehouse="良品仓", qty=210, units_per_box=100),
+            _item(shipment_sn="SP2", warehouse="杭州虚拟仓", qty=201, units_per_box=100),
+        ])
+        self.assertEqual([(row.warehouse, row.qty) for row in result.rows if row.remark == "借箱合并"], [
+            ("杭州虚拟仓", 101),
+        ])
+        for warehouse, qty in [("良品仓", 210), ("杭州虚拟仓", 201)]:
+            self.assertEqual(sum(row.qty for row in result.rows if row.warehouse == warehouse), qty)
 
     def test_small_volume_uses_20_cube(self):
         # 很小体积 → 20³
