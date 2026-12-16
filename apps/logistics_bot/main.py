@@ -30,7 +30,7 @@ _TRACK_NOTIFY_HEALTHY_RUN_SEC = 10 * 60
 
 
 def _start_track_notify_daemon(logger) -> None:
-    """Mon/Wed 10:00 轨迹查询：子进程跑，让定时任务和 Stream 独立运行。
+    """每周一 10:00 轨迹查询：子进程跑，让定时任务和 Stream 独立运行。
 
     子进程退出后按指数退避自动重启（30s → 最长 30min），否则调度会静默停掉。
     """
@@ -62,7 +62,7 @@ def _start_track_notify_daemon(logger) -> None:
             delay = min(delay * 2, _TRACK_NOTIFY_RESTART_MAX_SEC)
 
     threading.Thread(target=_target, name="track-notify", daemon=True).start()
-    logger.info("track_notify subprocess scheduler started (Mon/Wed 10:00 Asia/Shanghai)")
+    logger.info("track_notify subprocess scheduler started (Mon 10:00 Asia/Shanghai)")
 
 
 def main() -> None:
