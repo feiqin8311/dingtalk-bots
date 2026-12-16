@@ -11,7 +11,7 @@
 | 3. 不分仓拼箱 | `apps/pinxiang_bot` | 发货单 → 拼箱结果 → Amazon 模板 / 装箱表回填 | [README](apps/pinxiang_bot/README.md) |
 | 4. 分仓拼箱 | `apps/lcl_bot` | 分仓拼箱 + 运营转发 + 领星删单 | [README](apps/lcl_bot/README.md) |
 | 5. FBA 箱唛清理 | `apps/fba_label_bot` | 去掉箱唛 PDF 上的公司名和发货地 | — |
-| （定时） | `apps/track_notify` | 周一/周三 10:00 查轨迹并通知负责人；由入口进程以子进程拉起，挂掉自动重启 | [README](apps/track_notify/README.md) |
+| （定时） | `apps/track_notify` | 每周一 10:00 查轨迹并通知负责人；由入口进程以子进程拉起，挂掉自动重启 | [README](apps/track_notify/README.md) |
 
 入口与路由说明见 [apps/logistics_bot/README.md](apps/logistics_bot/README.md)。
 

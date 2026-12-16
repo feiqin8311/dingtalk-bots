@@ -132,7 +132,7 @@ class PendingCheckpointTests(unittest.TestCase):
 
 
 class ScheduleAndDeliverTests(unittest.TestCase):
-    def test_next_run_at_mon_wed_1000_and_catchup(self):
+    def test_next_run_at_mon_1000_and_catchup(self):
         from apps.track_notify.main import SCHEDULE_HOUR, _next_run_at
 
         self.assertEqual(SCHEDULE_HOUR, 10)
@@ -145,7 +145,18 @@ class ScheduleAndDeliverTests(unittest.TestCase):
         self.assertEqual(_next_run_at(mon_late, last_run_ymd=None), mon_late)
         self.assertEqual(
             _next_run_at(mon_late, last_run_ymd="2026-08-03"),
-            datetime(2026, 8, 5, 10, 0, 0, tzinfo=CST),
+            datetime(2026, 8, 10, 10, 0, 0, tzinfo=CST),
+        )
+        # 周三不再触发定时或补跑，直接排到下周一
+        wed_before = datetime(2026, 8, 5, 9, 59, 0, tzinfo=CST)
+        wed_late = datetime(2026, 8, 5, 10, 5, 0, tzinfo=CST)
+        self.assertEqual(
+            _next_run_at(wed_before, last_run_ymd="2026-08-03"),
+            datetime(2026, 8, 10, 10, 0, 0, tzinfo=CST),
+        )
+        self.assertEqual(
+            _next_run_at(wed_late, last_run_ymd="2026-08-03"),
+            datetime(2026, 8, 10, 10, 0, 0, tzinfo=CST),
         )
 
     def test_deliver_defers_mark_until_all_recipients_ok(self):
