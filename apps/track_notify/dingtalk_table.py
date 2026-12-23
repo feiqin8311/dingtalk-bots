@@ -40,6 +40,7 @@ class TableRow:
     eta_date: date | None
     delivered_at: date | None
     shipped_at: date | None = None  # 发货时间：钉钉毫秒时间戳 → date
+    actual_sail_at: date | None = None  # 实际开船：钉钉毫秒时间戳 → date
     owners: list[dict[str, str]] = field(default_factory=list)
     channel: str = ""
     site: str = ""
@@ -211,6 +212,39 @@ class DingTalkNotableClient:
                 break
         return records
 
+    def update_records(
+        self,
+        doc_key: str,
+        sheet_id: str,
+        updates: list[tuple[str, dict[str, Any]]],
+        *,
+        batch_size: int = 50,
+    ) -> list[str]:
+        """批量更新多维表记录字段；仅传需要修改的列名和值。"""
+        clean = [
+            (str(rid).strip(), dict(fields))
+            for rid, fields in updates
+            if str(rid).strip() and fields
+        ]
+        if not clean:
+            return []
+        op = urllib.parse.quote(self.operator_union_id)
+        url = f"{self.api_base_url}/v1.0/notable/bases/{doc_key}/sheets/{sheet_id}/records?operatorId={op}"
+        updated_ids: list[str] = []
+        step = max(1, int(batch_size))
+        for start in range(0, len(clean), step):
+            chunk = clean[start : start + step]
+            body = {
+                "records": [
+                    {"id": rid, "fields": fields}
+                    for rid, fields in chunk
+                ]
+            }
+            data = self._request("PUT", url, body)
+            ids = data.get("recordIds") or [rid for rid, _ in chunk]
+            updated_ids.extend(str(i) for i in ids)
+        return updated_ids
+
     def iter_candidate_rows(
         self,
         doc_key: str,
@@ -248,6 +282,7 @@ class DingTalkNotableClient:
                     continue
             eta = _ts_to_date(fields.get("预计船期"))
             delivered = _ts_to_date(fields.get("实际送仓时间"))
+            actual_sail = _ts_to_date(fields.get("实际开船"))
             if delivered is not None:
                 continue
             if eta is not None and eta > today:
@@ -264,6 +299,7 @@ class DingTalkNotableClient:
                     eta_date=eta,
                     delivered_at=delivered,
                     shipped_at=shipped,
+                    actual_sail_at=actual_sail,
                     owners=_owners(fields.get("负责人")),
                     channel=_field_text(fields.get("出运渠道")),
                     site=_field_text(fields.get("站点")),

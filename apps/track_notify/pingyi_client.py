@@ -39,6 +39,12 @@ class TrackShipment:
     track_status: str
     track_status_name: str
     events: list[TrackEvent]
+    channel_tracking_no: str = ""
+
+    @property
+    def preferred_logistics_no(self) -> str:
+        """回填物流编号优先级：渠道转单号 > 跟踪单号。"""
+        return (self.channel_tracking_no or self.tracking_no or "").strip()
 
     def format_notify_line(self, event: TrackEvent, fba_code: str = "") -> str:
         # 文档：FBA编码 + 时间 + 状态
@@ -150,6 +156,7 @@ class PingyiClient:
             track_status=str(row.get("track_status") or "").strip(),
             track_status_name=str(row.get("track_status_name") or "").strip(),
             events=events,
+            channel_tracking_no=str(row.get("channel_hawbcode") or "").strip(),
         )
 
     def get_tracking_number(self, reference_no: str) -> dict[str, Any] | None:
