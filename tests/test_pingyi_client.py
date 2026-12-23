@@ -9,7 +9,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "apps" / "track_notify"
 
-from apps.track_notify.pingyi_client import PingyiClient, TrackEvent  # noqa: E402
+from apps.track_notify.pingyi_client import PingyiClient, TrackEvent, TrackShipment  # noqa: E402
 
 
 SAMPLE_TRACK = {
@@ -19,6 +19,7 @@ SAMPLE_TRACK = {
         {
             "shipper_hawbcode": "FBA19JTBN929",
             "server_hawbcode": "PY1196336835",
+            "channel_hawbcode": "1Z2K28F30303533132",
             "destination_country": "US",
             "track_status": "NC",
             "track_status_name": "清关中",
@@ -72,6 +73,8 @@ class PingyiClientTests(unittest.TestCase):
         assert shipment is not None
         self.assertEqual(shipment.reference_no, "FBA19JTBN929")
         self.assertEqual(shipment.tracking_no, "PY1196336835")
+        self.assertEqual(shipment.channel_tracking_no, "1Z2K28F30303533132")
+        self.assertEqual(shipment.preferred_logistics_no, "1Z2K28F30303533132")
         self.assertEqual(shipment.track_status_name, "清关中")
         self.assertEqual(len(shipment.events), 2)
         self.assertEqual(shipment.events[0].track_code, "IR")
@@ -127,6 +130,28 @@ class PingyiClientTests(unittest.TestCase):
             with patch("apps.track_notify.pingyi_client.time.sleep", return_value=None):
                 with self.assertRaises(TimeoutError):
                     client.get_track("FBA19JTBN929")
+
+    def test_preferred_logistics_no_fallback(self):
+        with_channel = TrackShipment(
+            reference_no="FBA1",
+            tracking_no="PY1",
+            destination_country="US",
+            track_status="",
+            track_status_name="",
+            events=[],
+            channel_tracking_no="1Z123",
+        )
+        without_channel = TrackShipment(
+            reference_no="FBA2",
+            tracking_no="PY2",
+            destination_country="US",
+            track_status="",
+            track_status_name="",
+            events=[],
+            channel_tracking_no="",
+        )
+        self.assertEqual(with_channel.preferred_logistics_no, "1Z123")
+        self.assertEqual(without_channel.preferred_logistics_no, "PY2")
 
 
 if __name__ == "__main__":

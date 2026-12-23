@@ -332,6 +332,73 @@ def _report_missing_key(
     return n, True, [line]
 
 
+def _pingyi_needs_logistics_backfill(row: TableRow) -> bool:
+    """平谊回填条件：物流编号为空，且实际开船时间已有。"""
+    return (
+        _carrier_kind(row.carrier) == "pingyi"
+        and not row.logistics_nos
+        and row.actual_sail_at is not None
+    )
+
+
+def _apply_pingyi_backfill(
+    row: TableRow,
+    found: dict[str, str],
+    *,
+    table: DingTalkNotableClient,
+    config: TrackNotifyConfig,
+    bucket: list[ReportItem],
+    stats: dict[str, int],
+    dry_run: bool,
+    logger: logging.Logger,
+) -> None:
+    if not row.record_id or not _pingyi_needs_logistics_backfill(row):
+        return
+    values: list[str] = []
+    for code in row.fba_codes:
+        val = (found.get(code) or "").strip()
+        if val and val not in values:
+            values.append(val)
+    if not values:
+        return
+    joined_comma = ",".join(values)
+    if dry_run:
+        logger.info(
+            "[dry-run] pingyi backfill record=%s invoice=%s 物流编号=%s",
+            row.record_id,
+            row.invoice_no,
+            joined_comma,
+        )
+        return
+    try:
+        table.update_records(
+            config.dingtalk_doc_key,
+            config.dingtalk_sheet_id,
+            [(row.record_id, {"物流编号": "\n".join(values)})],
+        )
+    except Exception as exc:
+        stats["pingyi_backfill_failed"] += 1
+        logger.warning(
+            "pingyi backfill failed record=%s invoice=%s: %s",
+            row.record_id,
+            row.invoice_no,
+            exc,
+        )
+        return
+    stats["pingyi_backfilled"] += 1
+    row.logistics_nos = list(values)
+    fba_set = set(row.fba_codes)
+    for item in bucket:
+        if item.shipment_key in fba_set and not item.logistics_no:
+            item.logistics_no = joined_comma
+    logger.info(
+        "pingyi backfill ok record=%s invoice=%s 物流编号=%s",
+        row.record_id,
+        row.invoice_no,
+        joined_comma,
+    )
+
+
 def _process_pingyi_row(
     row: TableRow,
     *,
@@ -339,6 +406,7 @@ def _process_pingyi_row(
     store: TrackStateStore,
     bucket: list[ReportItem],
     logger: logging.Logger,
+    backfill_out: dict[str, str] | None = None,
 ) -> tuple[int, bool, list[str]]:
     codes = row.fba_codes
     if not codes:
@@ -402,13 +470,18 @@ def _process_pingyi_row(
                 dropped,
             )
         logger.info(
-            "track record=%s fba=%s tracking=%s status=%s events=%s",
+            "track record=%s fba=%s tracking=%s channel=%s status=%s events=%s",
             row.record_id,
             code,
             shipment.tracking_no,
+            shipment.channel_tracking_no,
             shipment.track_status_name or shipment.track_status,
             len(shipment.events),
         )
+        if backfill_out is not None and _pingyi_needs_logistics_backfill(row):
+            preferred = shipment.preferred_logistics_no
+            if preferred:
+                backfill_out[code] = preferred
         notified += _emit_events(
             row=row,
             shipment=shipment,
@@ -1091,6 +1164,7 @@ def _retry_pingyi_query_errors(
     store: TrackStateStore,
     logger: logging.Logger,
     pause_sec: float = 1.0,
+    backfill_by_record: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, int]:
     """
     平谊瞬时超时：全量结束后对 query_error 再串行重查 1 轮。
@@ -1173,6 +1247,10 @@ def _retry_pingyi_query_errors(
             len(shipment.events),
             shipment.track_status_name or shipment.track_status,
         )
+        if backfill_by_record is not None and _pingyi_needs_logistics_backfill(row):
+            preferred = shipment.preferred_logistics_no
+            if preferred:
+                backfill_by_record.setdefault(row.record_id, {})[code] = preferred
         _emit_events(
             row=row,
             shipment=shipment,
@@ -1441,6 +1519,7 @@ def _process_row(
     bucket: list[ReportItem],
     logger: logging.Logger,
     yinghe_platform: str = "yinghe",
+    backfill_out: dict[str, str] | None = None,
 ) -> tuple[int, bool, list[str]]:
     if not row.record_id:
         return 0, False, []
@@ -1453,7 +1532,12 @@ def _process_row(
             logger.error("skip pingyi record=%s: pingyi client missing", row.record_id)
             return 0, False, [line]
         return _process_pingyi_row(
-            row, client=pingyi, store=store, bucket=bucket, logger=logger
+            row,
+            client=pingyi,
+            store=store,
+            bucket=bucket,
+            logger=logger,
+            backfill_out=backfill_out,
         )
     if kind == "longzhou":
         return _process_longzhou_row(
@@ -1537,6 +1621,8 @@ def run_once(config: TrackNotifyConfig, *, dry_run: bool = False) -> dict[str, i
         "gateway_recovered": 0,
         "pingyi_retry": 0,
         "pingyi_recovered": 0,
+        "pingyi_backfilled": 0,
+        "pingyi_backfill_failed": 0,
         "meitong_retry": 0,
         "meitong_recovered": 0,
         "pending_resumed": 0,
@@ -1604,8 +1690,11 @@ def run_once(config: TrackNotifyConfig, *, dry_run: bool = False) -> dict[str, i
             int(config.gateway_timeout_sec),
         )
 
-        def _work(row: TableRow) -> tuple[TableRow, int, bool, list[str], list[ReportItem]]:
+        def _work(
+            row: TableRow,
+        ) -> tuple[TableRow, int, bool, list[str], list[ReportItem], dict[str, str]]:
             local: list[ReportItem] = []
+            local_backfill: dict[str, str] = {}
             collected, query_ok, issues = _process_row(
                 row,
                 pingyi=pingyi,
@@ -1615,14 +1704,18 @@ def run_once(config: TrackNotifyConfig, *, dry_run: bool = False) -> dict[str, i
                 bucket=local,
                 logger=logger,
                 yinghe_platform=config.yinghe_gateway_platform,
+                backfill_out=local_backfill if _pingyi_needs_logistics_backfill(row) else None,
             )
-            return row, collected, query_ok, issues, local
+            return row, collected, query_ok, issues, local, local_backfill
+
+        backfill_by_record: dict[str, dict[str, str]] = {}
+        backfilled_records: set[str] = set()
 
         # AGL ~80s/单；ThreadPool 并发，避免 45 条串行 1h+
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(_work, row) for row in pending]
             for fut in as_completed(futures):
-                row, collected, query_ok, issues, local = fut.result()
+                row, collected, query_ok, issues, local, local_backfill = fut.result()
                 kind = _carrier_kind(row.carrier)
                 if kind in {"pingyi", "baosen"} and not row.fba_codes:
                     stats["missing_key"] += 1
@@ -1645,6 +1738,20 @@ def run_once(config: TrackNotifyConfig, *, dry_run: bool = False) -> dict[str, i
                     else:
                         seen_keys.add(k)
                     bucket.append(it)
+                if local_backfill:
+                    backfill_by_record.setdefault(row.record_id, {}).update(local_backfill)
+                if query_ok and row.record_id in backfill_by_record:
+                    _apply_pingyi_backfill(
+                        row,
+                        backfill_by_record[row.record_id],
+                        table=table,
+                        config=config,
+                        bucket=bucket,
+                        stats=stats,
+                        dry_run=dry_run,
+                        logger=logger,
+                    )
+                    backfilled_records.add(row.record_id)
                 if issues:
                     stats["query_issues"] += len(issues)
                     issue_lines.extend(issues)
@@ -1688,8 +1795,22 @@ def run_once(config: TrackNotifyConfig, *, dry_run: bool = False) -> dict[str, i
             store=store,
             logger=logger,
             pause_sec=1.0,
+            backfill_by_record=backfill_by_record,
         )
         stats.update(py_retry)
+        for row in pending:
+            if row.record_id in backfill_by_record and row.record_id not in backfilled_records:
+                _apply_pingyi_backfill(
+                    row,
+                    backfill_by_record[row.record_id],
+                    table=table,
+                    config=config,
+                    bucket=bucket,
+                    stats=stats,
+                    dry_run=dry_run,
+                    logger=logger,
+                )
+                backfilled_records.add(row.record_id)
         mt_retry = _retry_meitong_query_errors(
             bucket,
             pending,

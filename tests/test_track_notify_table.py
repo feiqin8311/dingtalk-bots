@@ -211,6 +211,72 @@ class NotifyRoutingTests(unittest.TestCase):
         )
 
 
+class ActualSailAndUpdateTests(unittest.TestCase):
+    def test_iter_candidate_rows_reads_actual_sail_at(self):
+        from unittest.mock import patch
+
+        from apps.track_notify.dingtalk_table import DingTalkNotableClient
+
+        today = date(2026, 8, 24)
+        shipped = _ms(date(2026, 5, 18))
+        sailed = _ms(date(2026, 6, 1))
+        records = [
+            {
+                "id": "r1",
+                "fields": {
+                    "货代公司": "平谊",
+                    "发票号": "INV1",
+                    "发货时间": shipped,
+                    "实际开船": sailed,
+                },
+            },
+            {
+                "id": "r2",
+                "fields": {
+                    "货代公司": "平谊",
+                    "发票号": "INV2",
+                    "发货时间": shipped,
+                },
+            },
+        ]
+        client = DingTalkNotableClient("k", "s", operator_union_id="op")
+        with patch.object(client, "list_all_records", return_value=records):
+            rows = client.iter_candidate_rows("doc", "sheet", today=today)
+        self.assertEqual(rows[0].actual_sail_at, date(2026, 6, 1))
+        self.assertIsNone(rows[1].actual_sail_at)
+
+    def test_update_records_batches_and_calls_put(self):
+        from unittest.mock import patch
+
+        from apps.track_notify.dingtalk_table import DingTalkNotableClient
+
+        client = DingTalkNotableClient("k", "s", operator_union_id="op+1")
+        calls = []
+
+        def fake_request(method, url, body=None, *, auth=True):
+            calls.append((method, url, body))
+            return {"success": True, "recordIds": [r["id"] for r in body["records"]]}
+
+        with patch.object(client, "_request", side_effect=fake_request):
+            ids = client.update_records(
+                "doc1",
+                "sheet1",
+                [
+                    ("r1", {"物流编号": "A"}),
+                    ("", {"物流编号": "SKIP"}),
+                    ("r2", {}),
+                    ("r3", {"物流编号": "B"}),
+                ],
+                batch_size=1,
+            )
+        self.assertEqual(ids, ["r1", "r3"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], "PUT")
+        self.assertIn("/v1.0/notable/bases/doc1/sheets/sheet1/records?operatorId=op%2B1", calls[0][1])
+        self.assertEqual(calls[0][2], {"records": [{"id": "r1", "fields": {"物流编号": "A"}}]})
+        self.assertEqual(calls[1][2], {"records": [{"id": "r3", "fields": {"物流编号": "B"}}]})
+
+
 if __name__ == "__main__":
     unittest.main()
 
