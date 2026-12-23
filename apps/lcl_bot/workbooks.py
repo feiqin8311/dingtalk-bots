@@ -7,6 +7,31 @@ import pandas as pd
 
 from .processor import PackingBoxProcessor
 
+
+def _ffill_group_specs(df: pd.DataFrame) -> pd.DataFrame:
+    """仅在同一普通拼箱小组的连续行内向下填充合并单元格的箱规/重量，避免跨组串行污染。"""
+    out = df.copy()
+    if '小组名称' not in out.columns:
+        return out
+
+    out['小组名称'] = out['小组名称'].ffill()
+    group_runs = (out['小组名称'] != out['小组名称'].shift()).cumsum()
+    special_mask = out['小组名称'].astype(str).apply(
+        lambda name: any(token in name for token in ('单独装箱', '拆箱单独装'))
+    )
+    normal_mask = out['小组名称'].notna() & ~special_mask
+    if not normal_mask.any():
+        return out
+
+    spec_cols = [c for c in ('单箱重量', '单箱理论长', '单箱理论宽', '单箱理论高') if c in out.columns]
+    if spec_cols:
+        out.loc[normal_mask, spec_cols] = (
+            out.loc[normal_mask]
+            .groupby(group_runs.loc[normal_mask], sort=False)[spec_cols]
+            .ffill()
+        )
+    return out
+
 def _load_modified_packing_result(file_path: str) -> pd.DataFrame:
     """读取并校验修正版拼箱结果"""
     sheet_name = '拼箱计算结果'
@@ -31,10 +56,7 @@ def _load_modified_packing_result(file_path: str) -> pd.DataFrame:
     if missing_columns:
         raise ValueError(f"缺少必要列：{', '.join(missing_columns)}")
 
-    merge_summary = merge_summary.copy()
-    fill_columns = ['小组名称', '单箱重量', '单箱理论长', '单箱理论宽', '单箱理论高']
-    for col in fill_columns:
-        merge_summary[col] = merge_summary[col].ffill()
+    merge_summary = _ffill_group_specs(merge_summary)
 
     sku_series = merge_summary['SKU'].dropna().map(lambda value: str(value).strip())
     merge_summary = merge_summary.loc[sku_series[sku_series != ''].index].copy()
@@ -74,9 +96,7 @@ def _load_modified_packing_result(file_path: str) -> pd.DataFrame:
 
 
 def _fill_amazon_packaging(packing_result_path: str, amazon_file_path: str, final_result_path: str) -> None:
-    summary = pd.read_excel(packing_result_path, sheet_name='拼箱计算结果')
-    cols = ['小组名称', '单箱重量', '单箱理论长', '单箱理论高', '单箱理论宽']
-    summary[cols] = summary[cols].ffill()
+    summary = _ffill_group_specs(pd.read_excel(packing_result_path, sheet_name='拼箱计算结果'))
     processor = PackingBoxProcessor(input_file_path=packing_result_path, output_file_path=packing_result_path)
     processor.insert_data_to_amazon_packaging(amazon_file_path, summary)
     if os.path.abspath(amazon_file_path) != os.path.abspath(final_result_path):
@@ -84,9 +104,6 @@ def _fill_amazon_packaging(packing_result_path: str, amazon_file_path: str, fina
 
 
 def _create_amazon_template_v2(packing_result_path: str, template_path: str, template_source: str) -> None:
-    summary = pd.read_excel(packing_result_path, sheet_name='拼箱计算结果')
-    for col in ['小组名称', '单箱重量', '单箱理论长', '单箱理论高', '单箱理论宽']:
-        if col in summary.columns:
-            summary[col] = summary[col].ffill()
+    summary = _ffill_group_specs(pd.read_excel(packing_result_path, sheet_name='拼箱计算结果'))
     processor = PackingBoxProcessor(input_file_path=packing_result_path, output_file_path=packing_result_path)
     processor.create_amazon_template(template_path, summary, template_source=template_source)

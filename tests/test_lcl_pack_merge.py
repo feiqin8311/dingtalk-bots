@@ -229,6 +229,131 @@ class LclPackMergeTest(unittest.TestCase):
             self.assertEqual(ws.cell(7, 13).value, 80)
             wb.close()
 
+    def test_same_shipment_duplicate_sku_rows_do_not_cartesian_multiply(self):
+        invoice = pd.DataFrame(
+            {
+                "发货单号": ["SP261222003", None, None],
+                "发货仓库（单据）": ["多仓库发货", None, None],
+                "发货仓库（单据明细）": ["良品仓", "良品仓", "良品仓"],
+                "品名": ["3pc地毯割刀OMT", "3pc地毯割刀OMT", "其他"],
+                "SKU": [801801, " 801801 ", 80989103],
+                "包装规格": ["13.50x1.00x8.50", "13.50x1.00x8.50", "7.30x7.50x2.00"],
+                "单品毛重": [80.0, 80.0, 55.0],
+                "发货量": [2080, 139, 600],
+            }
+        )
+        pack = pd.DataFrame(
+            {
+                "发货单号": ["SP261222003", None, None],
+                "SKU": ["801801", 801801, "80989103"],
+                "发货数量": [2080, 139, 600],
+                "单箱数量": [160, 160, 200],
+                "箱数": [13, 1, 3],
+                "箱子毛重（kg）": [13.5, 13.5, 11.6],
+                "箱子长度（cm）": [38.0, 38.0, 45.5],
+                "箱子宽度（cm）": [30.0, 30.0, 24.0],
+                "箱子高度（cm）": [25.0, 25.0, 37.0],
+                "CBM（m³）-箱子": [0.03, 0.03, 0.04],
+                "总重量（kg）-箱子": [175.5, 13.5, 34.8],
+            }
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dup_sku.xlsx"
+            with pd.ExcelWriter(path) as writer:
+                invoice.to_excel(writer, sheet_name="发货单详情", index=False)
+                pack.to_excel(writer, sheet_name="装箱信息", index=False)
+
+            processor = PackingBoxProcessor(str(path), str(Path(tmp) / "out.xlsx"))
+            result = processor.process()
+
+        self.assertEqual(len(result), 3)
+        sku_801801 = result[result["SKU"].astype(str).str.strip() == "801801"]
+        self.assertEqual(len(sku_801801), 2)
+        self.assertCountEqual(sku_801801["发货数量"].tolist(), [2080, 135])
+        self.assertCountEqual(sku_801801["是否拼箱"].tolist(), ["不拼箱", "拼箱"])
+        self.assertTrue(result["单箱重量"].notna().all())
+        self.assertTrue((result["单箱理论高"] > 0).all())
+
+    def test_missing_pack_info_raises_instead_of_poisoning_groups(self):
+        invoice = pd.DataFrame(
+            {
+                "发货单号": ["SP1", None],
+                "发货仓库（单据明细）": ["良品仓", "良品仓"],
+                "品名": ["A", "B"],
+                "SKU": ["801801", "801103"],
+                "包装规格": ["10x10x2", "10x10x2"],
+                "单品毛重": [80.0, 90.0],
+                "发货量": [2080, 85],
+            }
+        )
+        pack = pd.DataFrame(
+            {
+                "发货单号": ["SP1"],
+                "SKU": ["801801"],
+                "发货数量": [2080],
+                "单箱数量": [160],
+                "箱子毛重（kg）": [13.5],
+                "箱子长度（cm）": [38.0],
+                "箱子宽度（cm）": [30.0],
+                "箱子高度（cm）": [25.0],
+                "CBM（m³）-箱子": [0.03],
+                "总重量（kg）-箱子": [175.5],
+            }
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "missing_pack.xlsx"
+            with pd.ExcelWriter(path) as writer:
+                invoice.to_excel(writer, sheet_name="发货单详情", index=False)
+                pack.to_excel(writer, sheet_name="装箱信息", index=False)
+
+            processor = PackingBoxProcessor(str(path), str(Path(tmp) / "out.xlsx"))
+            with self.assertRaises(ValueError) as ctx:
+                processor.process()
+
+        self.assertIn("801103", str(ctx.exception))
+
+    def test_missing_cbm_falls_back_to_box_dimensions(self):
+        invoice = pd.DataFrame(
+            {
+                "发货单号": ["SP1"],
+                "发货仓库（单据明细）": ["良品仓"],
+                "品名": ["A"],
+                "SKU": ["801103"],
+                "包装规格": ["10x10x2"],
+                "单品毛重": [90.0],
+                "发货量": [85],
+            }
+        )
+        pack = pd.DataFrame(
+            {
+                "发货单号": ["SP1"],
+                "SKU": ["801103"],
+                "发货数量": [85],
+                "单箱数量": [120],
+                "箱子毛重（kg）": [11.88],
+                "箱子长度（cm）": [32.0],
+                "箱子宽度（cm）": [32.0],
+                "箱子高度（cm）": [37.0],
+                "CBM（m³）-箱子": [None],
+                "总重量（kg）-箱子": [11.88],
+            }
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cbm_fallback.xlsx"
+            with pd.ExcelWriter(path) as writer:
+                invoice.to_excel(writer, sheet_name="发货单详情", index=False)
+                pack.to_excel(writer, sheet_name="装箱信息", index=False)
+
+            processor = PackingBoxProcessor(str(path), str(Path(tmp) / "out.xlsx"))
+            result = processor.process()
+
+        self.assertEqual(len(result), 1)
+        self.assertAlmostEqual(float(result.loc[0, "单箱重量"]), 1683.0, places=2)
+        self.assertGreater(float(result.loc[0, "单箱理论高"]), 0)
+
 
 def _write_sta_packaging_stub(path: Path, *, sheet_name: str, skus: list[tuple[str, int]], labels: tuple[str, ...]) -> None:
     wb = Workbook()

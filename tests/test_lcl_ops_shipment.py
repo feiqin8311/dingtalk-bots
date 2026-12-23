@@ -71,6 +71,29 @@ class LclOpsShipmentTest(unittest.TestCase):
         self.assertEqual(by_sku.loc["804011", "小组名称"], "杭州虚拟仓-第1组")
         self.assertEqual(by_sku.loc["804016", "小组名称"], "杭州虚拟仓-第3组")
 
+    def test_modified_packing_result_does_not_ffill_weight_across_groups(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "拼箱数据.xlsx"
+            self._write_packing_result(
+                path,
+                {
+                    "SKU": ["804020", "804016"],
+                    "发货仓库（单据）": ["杭州虚拟仓", "杭州虚拟仓"],
+                    "发货数量": [400, 700],
+                    "是否拼箱": ["拼箱", "拼箱"],
+                    "单份数量": [80, 100],
+                    "小组名称": ["杭州虚拟仓-第1组", "杭州虚拟仓-第2组"],
+                    "实际箱数": [5, 7],
+                    "单箱重量": [17975.28, None],
+                    "单箱理论长": [32, 29],
+                    "单箱理论宽": [25, 38],
+                    "单箱理论高": [54.94, 31],
+                },
+            )
+            with self.assertRaises(ValueError) as ctx:
+                _load_modified_packing_result(str(path))
+        self.assertIn("单箱重量", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -301,6 +301,13 @@ class PackingBoxProcessor:
         2) 再对低于 min_weight 的小组做再平衡（搬运/合并）
         """
         sku_list = df.to_dict('records')
+        invalid_weight_skus = [
+            str(item.get('SKU', ''))
+            for item in sku_list
+            if pd.isna(item.get('单份总重量')) or not math.isfinite(float(item['单份总重量']))
+        ]
+        if invalid_weight_skus:
+            raise ValueError(f"以下SKU单份总重量无效，无法分组拼箱：{', '.join(invalid_weight_skus)}")
         sku_list.sort(key=lambda x: x['单份总重量'], reverse=True)
 
         groups = []  # [{'skus': [...], 'weight': ...}]
@@ -438,6 +445,12 @@ class PackingBoxProcessor:
             merge_summary.groupby('小组名称')['单份体积'].sum().reset_index().rename(columns={'单份体积': '单箱体积'}),
             on='小组名称', how='left'
         )
+        invalid_vol_groups = merge_summary.loc[
+            merge_summary['单箱体积'].isna() | (merge_summary['单箱体积'] <= 0),
+            '小组名称',
+        ].dropna().unique().tolist()
+        if invalid_vol_groups:
+            raise ValueError(f"以下小组单箱体积无效（<=0 或缺失）：{', '.join(map(str, invalid_vol_groups))}")
         
         logger.info("✅ 体积计算完成：\n   - 单品体积：单品长×宽×高\n   - 单份体积：单品体积×单份数量\n   - 单箱体积：小组内所有单份体积合计")
         return merge_summary
@@ -672,7 +685,8 @@ class PackingBoxProcessor:
         cell.value = value
         cell.alignment = Alignment(horizontal=alignment, vertical='center')
 
-    def _normalize_sku_value(self, value):
+    @staticmethod
+    def _normalize_sku_value(value):
         """规范化SKU值，避免数字SKU在Excel读回时带 .0 导致无法匹配。"""
         if pd.isna(value):
             return ""
@@ -1138,9 +1152,8 @@ class PackingBoxProcessor:
 
     @staticmethod
     def _merge_invoice_with_pack_info(invoice_df, pack_info_df):
-        """按发货单号+SKU对齐装箱信息，避免同SKU跨仓笛卡尔积。"""
+        """按发货单号+SKU（及多行时的发货数量/出现次序）对齐装箱信息，避免笛卡尔积与类型不匹配。"""
         pack_cols = [
-            "SKU",
             "总重量（kg）-箱子",
             "总体积（m³）-箱子",
             "箱子毛重（kg）",
@@ -1149,14 +1162,116 @@ class PackingBoxProcessor:
             "箱子宽度（cm）",
             "箱子高度（cm）",
         ]
-        merge_keys = ["SKU"]
-        if "发货单号" in invoice_df.columns and "发货单号" in pack_info_df.columns:
-            pack_info_df = pack_info_df.copy()
-            pack_info_df["发货单号"] = pack_info_df["发货单号"].ffill()
-            if invoice_df["发货单号"].notna().any() and pack_info_df["发货单号"].notna().any():
-                pack_cols = ["发货单号", *pack_cols]
-                merge_keys = ["发货单号", "SKU"]
-        return invoice_df.merge(pack_info_df[pack_cols], on=merge_keys, how="left")
+        inv = invoice_df.copy()
+        pack = pack_info_df.copy()
+        inv["_sku_key"] = inv["SKU"].apply(PackingBoxProcessor._normalize_sku_value)
+        pack["_sku_key"] = pack["SKU"].apply(PackingBoxProcessor._normalize_sku_value)
+
+        base_keys = ["_sku_key"]
+        if "发货单号" in inv.columns and "发货单号" in pack.columns:
+            inv_sn = inv["发货单号"].ffill().astype("string").str.strip().fillna("")
+            pack_sn = pack["发货单号"].ffill().astype("string").str.strip().fillna("")
+            if (inv_sn != "").any() and (pack_sn != "").any():
+                inv["_sn_key"] = inv_sn
+                pack["_sn_key"] = pack_sn
+                base_keys = ["_sn_key", "_sku_key"]
+
+        available_pack_cols = [c for c in pack_cols if c in pack.columns]
+        for col in available_pack_cols:
+            if col not in inv.columns:
+                inv[col] = np.nan
+
+        pack["_pack_hit"] = True
+        inv["_pack_hit"] = False
+
+        def _apply_lookup(lookup_keys: list[str]) -> None:
+            missing_mask = ~inv["_pack_hit"]
+            if not missing_mask.any():
+                return
+            dedup_pack = pack.drop_duplicates(subset=lookup_keys, keep="first")
+            matched = inv.loc[missing_mask, lookup_keys].merge(
+                dedup_pack[lookup_keys + available_pack_cols + ["_pack_hit"]],
+                on=lookup_keys,
+                how="left",
+            )
+            matched.index = inv.index[missing_mask]
+            hit_mask = matched["_pack_hit"].eq(True)
+            if not hit_mask.any():
+                return
+            hit_index = matched.index[hit_mask]
+            for col in available_pack_cols:
+                inv.loc[hit_index, col] = matched.loc[hit_index, col]
+            inv.loc[hit_index, "_pack_hit"] = True
+
+        helper_cols = ["_sku_key", "_sn_key", "_qty_key", "_occ", "_pack_hit"]
+        if "发货数量" in inv.columns and "发货数量" in pack.columns:
+            inv["_qty_key"] = pd.to_numeric(inv["发货数量"], errors="coerce")
+            pack["_qty_key"] = pd.to_numeric(pack["发货数量"], errors="coerce")
+            qty_keys = [*base_keys, "_qty_key"]
+            inv["_occ"] = inv.groupby(qty_keys, dropna=False).cumcount()
+            pack["_occ"] = pack.groupby(qty_keys, dropna=False).cumcount()
+            _apply_lookup([*qty_keys, "_occ"])
+            _apply_lookup(qty_keys)
+
+        _apply_lookup(base_keys)
+        return inv.drop(columns=[c for c in helper_cols if c in inv.columns])
+
+    @staticmethod
+    def _validate_pack_info_fields(invoice_df: pd.DataFrame) -> pd.DataFrame:
+        """校验合并后的发货与装箱关键字段，缺失或非正值立即显式报错。"""
+        df = invoice_df.copy()
+        for col in (
+            "发货数量",
+            "单箱数量",
+            "箱子毛重（kg）",
+            "总体积（m³）-箱子",
+            "箱子长度（cm）",
+            "箱子宽度（cm）",
+            "箱子高度（cm）",
+        ):
+            if col in df.columns:
+                df[col] = pd.to_numeric(df[col], errors="coerce")
+
+        # 若 CBM 缺失/<=0 但箱子长宽高有效，按箱子尺寸反推单箱体积（m³）
+        if all(c in df.columns for c in ("总体积（m³）-箱子", "箱子长度（cm）", "箱子宽度（cm）", "箱子高度（cm）")):
+            vol = df["总体积（m³）-箱子"]
+            dims_valid = (
+                (df["箱子长度（cm）"] > 0)
+                & (df["箱子宽度（cm）"] > 0)
+                & (df["箱子高度（cm）"] > 0)
+            )
+            need_vol = (vol.isna() | (vol <= 0)) & dims_valid
+            if need_vol.any():
+                df.loc[need_vol, "总体积（m³）-箱子"] = (
+                    df.loc[need_vol, "箱子长度（cm）"]
+                    * df.loc[need_vol, "箱子宽度（cm）"]
+                    * df.loc[need_vol, "箱子高度（cm）"]
+                    / UnitConverter.M3_TO_CM3
+                )
+
+        required_positive = ("发货数量", "单箱数量", "箱子毛重（kg）", "总体积（m³）-箱子")
+        bad_details: list[str] = []
+        for _, row in df.iterrows():
+            missing = [
+                col
+                for col in required_positive
+                if col not in df.columns
+                or pd.isna(row.get(col))
+                or not math.isfinite(float(row[col]))
+                or float(row[col]) <= 0
+            ]
+            if missing:
+                sku = PackingBoxProcessor._normalize_sku_value(row.get("SKU")) or "未知SKU"
+                sn = str(row.get("发货单号") or "").strip()
+                label = f"{sn}-{sku}" if sn else sku
+                bad_details.append(f"{label}（缺少/无效：{', '.join(missing)}）")
+
+        if bad_details:
+            raise ValueError(
+                "以下SKU缺少有效装箱信息或数量/重量/体积非正值，无法计算拼箱："
+                f"{'；'.join(bad_details)}。请核对「装箱信息」与「发货单详情」的SKU及数据后重试。"
+            )
+        return df
 
     def _load_and_preprocess_data(self):
         """加载并预处理数据"""
@@ -1187,7 +1302,7 @@ class PackingBoxProcessor:
         invoice_df['单品高（cm）'] = pd.to_numeric(dimensions[2], errors='coerce')
         
         # 更改列名
-        invoice_df.rename(columns={'发货量': '发货数量', '单品毛重': '单品毛重（g）'}, inplace=True)
+        invoice_df = invoice_df.rename(columns={'发货量': '发货数量', '单品毛重': '单品毛重（g）'})
         
         # 读取并合并装箱信息
         pack_info_df = pd.read_excel(self.input_file_path, sheet_name="装箱信息")
@@ -1196,9 +1311,10 @@ class PackingBoxProcessor:
         if 'CBM（m³）-箱子' in pack_info_df.columns:
             if '总体积（m³）-箱子' in pack_info_df.columns:
                 pack_info_df = pack_info_df.drop(columns=['总体积（m³）-箱子'])
-            pack_info_df.rename(columns={'CBM（m³）-箱子': '总体积（m³）-箱子'}, inplace=True)
+            pack_info_df = pack_info_df.rename(columns={'CBM（m³）-箱子': '总体积（m³）-箱子'})
             
         invoice_df = self._merge_invoice_with_pack_info(invoice_df, pack_info_df)
+        invoice_df = self._validate_pack_info_fields(invoice_df)
         # 重新计算箱数
         invoice_df['箱数'] = invoice_df['发货数量'] / invoice_df['单箱数量']
         invoice_df = self._apply_non_integer_large_box_repacking(invoice_df)
