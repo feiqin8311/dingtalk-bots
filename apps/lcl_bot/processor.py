@@ -117,6 +117,7 @@ class PackingBoxProcessor:
         self.boxes_per_share = 5
         self.min_boxes_for_split = 5
         self.max_iteration = 100
+        self.hangzhou_kongqi_max_volume = 50000
         
         # 列名配置
         self.REQUIRED_COLUMNS = ['单品长（cm）', '单品宽（cm）', '单品高（cm）', '单份数量', '小组名称']
@@ -204,6 +205,57 @@ class PackingBoxProcessor:
         name = str(group_name)
         return any(token in name for token in self.SPECIAL_GROUPS)
 
+    @staticmethod
+    def _is_hangzhou_kongqi_item(item) -> bool:
+        """判断记录是否属于杭州虚拟仓且品名含“开孔器”。"""
+        warehouse = str(item.get("发货仓库（单据）") or "").strip()
+        name = str(item.get("品名") or "")
+        return warehouse == "杭州虚拟仓" and "开孔器" in name
+
+    @staticmethod
+    def _compute_share_volume(item) -> float:
+        """获取单份体积（cm³），优先使用已算出的单份体积，其次按箱规或单品尺寸推算。"""
+        existing = item.get("单份体积")
+        if existing is not None and pd.notna(existing):
+            val = float(existing)
+            if math.isfinite(val):
+                return val
+
+        share_qty = item.get("单份数量")
+        if share_qty is None or pd.isna(share_qty):
+            return 0.0
+        share_qty = float(share_qty)
+
+        box_cbm = item.get("总体积（m³）-箱子")
+        per_box = item.get("单箱数量")
+        if (
+            box_cbm is not None
+            and per_box is not None
+            and pd.notna(box_cbm)
+            and pd.notna(per_box)
+            and float(per_box) > 0
+        ):
+            return float(box_cbm) * UnitConverter.M3_TO_CM3 / float(per_box) * share_qty
+
+        length = item.get("单品长（cm）")
+        width = item.get("单品宽（cm）")
+        height = item.get("单品高（cm）")
+        if all(x is not None and pd.notna(x) for x in (length, width, height)):
+            return float(length) * float(width) * float(height) * share_qty
+        return 0.0
+
+    def _fits_hangzhou_kongqi_volume(
+        self,
+        has_hz_kongqi_a: bool,
+        vol_a: float,
+        has_hz_kongqi_b: bool,
+        vol_b: float,
+    ) -> bool:
+        """杭州虚拟仓且含“开孔器”的拼箱组单箱体积不得超过上限。"""
+        if not (has_hz_kongqi_a or has_hz_kongqi_b):
+            return True
+        return vol_a + vol_b <= self.hangzhou_kongqi_max_volume
+
     def merge_tail_with_non_packing(self, invoice_df, groups_list):
         """
         当尾组重量不达标时，贪心选取不拼箱SKU整体与尾组合并
@@ -243,29 +295,42 @@ class PackingBoxProcessor:
         
         merged_weight = last_group_weight
         merged_skus = list(last_group_skus)
+        merged_volume = sum(self._compute_share_volume(s) for s in merged_skus)
+        merged_hz_kongqi = any(self._is_hangzhou_kongqi_item(s) for s in merged_skus)
         used_sku_names = []
         
         for _, row in non_packing_df.iterrows():
             sku_total_weight = row["总重量g"]
-            
-            # 检查合并后是否会超过上限
-            if merged_weight + sku_total_weight <= self.max_weight_limit:
+            sku_data = {
+                "SKU": row["SKU"],
+                "发货数量": row["发货数量"],
+                "箱数": row["箱数"],
+                "单品毛重（g）": row["单品毛重（g）"],
+                "箱子毛重（kg）": row["箱子毛重（kg）"],
+                "单品长（cm）": row.get("单品长（cm）", 0),
+                "单品宽（cm）": row.get("单品宽（cm）", 0),
+                "单品高（cm）": row.get("单品高（cm）", 0),
+                "单份数量": row["发货数量"],  # 整体作为一份
+                "单份总重量": sku_total_weight,
+                "来源": "不拼箱合并",
+            }
+            for extra_col in ("发货仓库（单据）", "品名", "单箱数量", "总体积（m³）-箱子"):
+                if extra_col in row.index:
+                    sku_data[extra_col] = row[extra_col]
+
+            sku_total_volume = self._compute_share_volume(sku_data)
+            sku_hz_kongqi = self._is_hangzhou_kongqi_item(sku_data)
+
+            # 检查合并后是否会超过重量上限或杭州虚拟仓开孔器体积上限
+            if (
+                merged_weight + sku_total_weight <= self.max_weight_limit
+                and self._fits_hangzhou_kongqi_volume(
+                    merged_hz_kongqi, merged_volume, sku_hz_kongqi, sku_total_volume
+                )
+            ):
                 merged_weight += sku_total_weight
-                
-                # 将该SKU整体（所有箱）作为一个合并单元
-                sku_data = {
-                    "SKU": row["SKU"],
-                    "发货数量": row["发货数量"],
-                    "箱数": row["箱数"],
-                    "单品毛重（g）": row["单品毛重（g）"],
-                    "箱子毛重（kg）": row["箱子毛重（kg）"],
-                    "单品长（cm）": row.get("单品长（cm）", 0),
-                    "单品宽（cm）": row.get("单品宽（cm）", 0),
-                    "单品高（cm）": row.get("单品高（cm）", 0),
-                    "单份数量": row["发货数量"],  # 整体作为一份
-                    "单份总重量": sku_total_weight,
-                    "来源": "不拼箱合并",
-                }
+                merged_volume += sku_total_volume
+                merged_hz_kongqi = merged_hz_kongqi or sku_hz_kongqi
                 merged_skus.append(sku_data)
                 used_sku_names.append(row["SKU"])
                 
@@ -294,11 +359,12 @@ class PackingBoxProcessor:
 
 
     def group_skus_by_weight(self, df, min_weight, max_weight):
-        """根据单份总重量组合SKU，每个小组总重量尽量落在范围内
+        """根据单份总重量组合SKU，每个小组总重量尽量落在范围内；
+        若属于杭州虚拟仓且组内含“开孔器”，同时约束同箱体积不超过上限。
         
         策略：
         1) 先用“降序 + best-fit”填充每组，尽量接近 max_weight
-        2) 再对低于 min_weight 的小组做再平衡（搬运/合并）
+        2) 再对低于 min_weight 的小组做再平衡（搬运/互换/合并）
         """
         sku_list = df.to_dict('records')
         invalid_weight_skus = [
@@ -308,13 +374,18 @@ class PackingBoxProcessor:
         ]
         if invalid_weight_skus:
             raise ValueError(f"以下SKU单份总重量无效，无法分组拼箱：{', '.join(invalid_weight_skus)}")
+        for item in sku_list:
+            item['_share_volume'] = self._compute_share_volume(item)
+            item['_is_hz_kongqi'] = self._is_hangzhou_kongqi_item(item)
         sku_list.sort(key=lambda x: x['单份总重量'], reverse=True)
 
-        groups = []  # [{'skus': [...], 'weight': ...}]
+        groups = []  # [{'skus': [...], 'weight': ..., 'volume': ..., 'hz_kongqi': ...}]
         while sku_list:
             current = sku_list.pop(0)
             group_skus = [current]
             group_weight = current['单份总重量']
+            group_volume = current['_share_volume']
+            group_hz_kongqi = current['_is_hz_kongqi']
 
             while True:
                 remaining = max_weight - group_weight
@@ -325,7 +396,13 @@ class PackingBoxProcessor:
                 best_weight = -1
                 for i, sku in enumerate(sku_list):
                     w = sku['单份总重量']
-                    if w <= remaining and w > best_weight:
+                    if w > remaining:
+                        continue
+                    if not self._fits_hangzhou_kongqi_volume(
+                        group_hz_kongqi, group_volume, sku['_is_hz_kongqi'], sku['_share_volume']
+                    ):
+                        continue
+                    if w > best_weight:
                         best_weight = w
                         best_idx = i
                         if w == remaining:
@@ -337,8 +414,15 @@ class PackingBoxProcessor:
                 chosen = sku_list.pop(best_idx)
                 group_skus.append(chosen)
                 group_weight += chosen['单份总重量']
+                group_volume += chosen['_share_volume']
+                group_hz_kongqi = group_hz_kongqi or chosen['_is_hz_kongqi']
 
-            groups.append({'skus': group_skus, 'weight': group_weight})
+            groups.append({
+                'skus': group_skus,
+                'weight': group_weight,
+                'volume': group_volume,
+                'hz_kongqi': group_hz_kongqi,
+            })
 
         # 再平衡：尝试让低于 min_weight 的组达标
         max_rebalance_rounds = 100
@@ -360,6 +444,10 @@ class PackingBoxProcessor:
                         continue
                     if donor['weight'] - w < min_weight:
                         continue
+                    if not self._fits_hangzhou_kongqi_volume(
+                        receiver['hz_kongqi'], receiver['volume'], sku['_is_hz_kongqi'], sku['_share_volume']
+                    ):
+                        continue
                     new_weight = receiver['weight'] + w
                     key = (0 if new_weight >= min_weight else 1, abs(self.target_weight - new_weight))
                     if best_move is None or key < best_move['key']:
@@ -369,11 +457,67 @@ class PackingBoxProcessor:
                 donor = groups[best_move['donor_idx']]
                 sku = donor['skus'].pop(best_move['sku_idx'])
                 donor['weight'] -= sku['单份总重量']
+                donor['volume'] -= sku['_share_volume']
+                donor['hz_kongqi'] = any(s['_is_hz_kongqi'] for s in donor['skus'])
                 receiver['skus'].append(sku)
                 receiver['weight'] += sku['单份总重量']
+                receiver['volume'] += sku['_share_volume']
+                receiver['hz_kongqi'] = receiver['hz_kongqi'] or sku['_is_hz_kongqi']
                 continue
 
-            # 如果无法搬运，则尝试合并整个小组
+            # 体积受限时，尝试与富余组做 1v1 互换（例如用小体积重货换大体积轻货）
+            best_swap = None
+            for j, donor in enumerate(groups):
+                if j == under_idx:
+                    continue
+                for dk, d_sku in enumerate(donor['skus']):
+                    for rk, r_sku in enumerate(receiver['skus']):
+                        dw, rw = d_sku['单份总重量'], r_sku['单份总重量']
+                        if dw <= rw:
+                            continue
+                        new_rec_w = receiver['weight'] - rw + dw
+                        new_don_w = donor['weight'] - dw + rw
+                        if new_rec_w > max_weight or new_don_w < min_weight:
+                            continue
+                        rec_has_hz = any(
+                            s['_is_hz_kongqi'] for idx_s, s in enumerate(receiver['skus']) if idx_s != rk
+                        )
+                        don_has_hz = any(
+                            s['_is_hz_kongqi'] for idx_s, s in enumerate(donor['skus']) if idx_s != dk
+                        )
+                        if not self._fits_hangzhou_kongqi_volume(
+                            rec_has_hz,
+                            receiver['volume'] - r_sku['_share_volume'],
+                            d_sku['_is_hz_kongqi'],
+                            d_sku['_share_volume'],
+                        ):
+                            continue
+                        if not self._fits_hangzhou_kongqi_volume(
+                            don_has_hz,
+                            donor['volume'] - d_sku['_share_volume'],
+                            r_sku['_is_hz_kongqi'],
+                            r_sku['_share_volume'],
+                        ):
+                            continue
+                        key = (0 if new_rec_w >= min_weight else 1, abs(self.target_weight - new_rec_w))
+                        if best_swap is None or key < best_swap['key']:
+                            best_swap = {'donor_idx': j, 'd_idx': dk, 'r_idx': rk, 'key': key}
+
+            if best_swap:
+                donor = groups[best_swap['donor_idx']]
+                d_sku = donor['skus'][best_swap['d_idx']]
+                r_sku = receiver['skus'][best_swap['r_idx']]
+                donor['skus'][best_swap['d_idx']] = r_sku
+                receiver['skus'][best_swap['r_idx']] = d_sku
+                donor['weight'] += r_sku['单份总重量'] - d_sku['单份总重量']
+                donor['volume'] += r_sku['_share_volume'] - d_sku['_share_volume']
+                donor['hz_kongqi'] = any(s['_is_hz_kongqi'] for s in donor['skus'])
+                receiver['weight'] += d_sku['单份总重量'] - r_sku['单份总重量']
+                receiver['volume'] += d_sku['_share_volume'] - r_sku['_share_volume']
+                receiver['hz_kongqi'] = any(s['_is_hz_kongqi'] for s in receiver['skus'])
+                continue
+
+            # 如果无法搬运或互换，则尝试合并整个小组
             best_merge_idx = None
             best_merge_key = None
             for j, other in enumerate(groups):
@@ -381,6 +525,10 @@ class PackingBoxProcessor:
                     continue
                 combined = receiver['weight'] + other['weight']
                 if combined > max_weight:
+                    continue
+                if not self._fits_hangzhou_kongqi_volume(
+                    receiver['hz_kongqi'], receiver['volume'], other['hz_kongqi'], other['volume']
+                ):
                     continue
                 key = (0 if combined >= min_weight else 1, abs(self.target_weight - combined))
                 if best_merge_key is None or key < best_merge_key:
@@ -391,10 +539,17 @@ class PackingBoxProcessor:
                 other = groups.pop(best_merge_idx)
                 receiver['skus'].extend(other['skus'])
                 receiver['weight'] += other['weight']
+                receiver['volume'] += other['volume']
+                receiver['hz_kongqi'] = receiver['hz_kongqi'] or other['hz_kongqi']
                 continue
 
             # 无法再平衡，退出
             break
+
+        for g in groups:
+            for item in g['skus']:
+                item.pop('_share_volume', None)
+                item.pop('_is_hz_kongqi', None)
 
         groups_list = []
         for idx, g in enumerate(groups, start=1):
@@ -1369,8 +1524,9 @@ class PackingBoxProcessor:
         
         # 命中自动重算规则的SKU，直接按新单箱数量作为单份数量；其余保持原5份制逻辑。
         lcl_df["单份数量"] = lcl_df.apply(self._determine_units_per_box_for_packing, axis=1)
-        # 计算单份总重量
+        # 计算单份总重量与单份体积（供杭州虚拟仓开孔器分组时同步判断体积上限）
         lcl_df["单份总重量"] = lcl_df["单份数量"] * lcl_df["单品毛重（g）"]
+        lcl_df["单份体积"] = lcl_df.apply(self._compute_share_volume, axis=1)
 
         logger.info(lcl_df)
         used_groups = self._group_skus_by_compatible_box_count(lcl_df)
@@ -1427,7 +1583,7 @@ class PackingBoxProcessor:
         volume_series = pd.to_numeric(df.loc[df["小组名称"].isin(target_groups), "单箱体积"], errors="coerce")
         volume_by_group = volume_series.groupby(df.loc[df["小组名称"].isin(target_groups), "小组名称"]).max()
 
-        exceeded = volume_by_group[volume_by_group > 50000]
+        exceeded = volume_by_group[volume_by_group > self.hangzhou_kongqi_max_volume]
         if exceeded.empty:
             return
 
