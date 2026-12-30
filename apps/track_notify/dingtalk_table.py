@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import socket
 import ssl
 import time
@@ -166,11 +167,12 @@ class DingTalkNotableClient:
                 return data
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", errors="replace")
-                # 5xx / 429 可重试；4xx 直接失败
-                if exc.code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
-                    sleep_sec = min(30.0, 2.0 ** attempt)
+                # 5xx / 429 与钉钉 QPS 限流（HTTP 403 QpsLimitForApi）可退避重试；其余 4xx 直接失败
+                is_qps_limit = exc.code == 403 and "QpsLimit" in detail
+                if (exc.code in (429, 500, 502, 503, 504) or is_qps_limit) and attempt < self.max_retries:
+                    sleep_sec = min(30.0, 2.0 ** attempt) + random.uniform(0.2, 1.0)
                     _log.warning(
-                        "dingtalk HTTP %s retry %s/%s sleep=%.0fs: %s",
+                        "dingtalk HTTP %s retry %s/%s sleep=%.1fs: %s",
                         exc.code,
                         attempt,
                         self.max_retries,
@@ -213,6 +215,7 @@ class DingTalkNotableClient:
             next_token = data.get("nextToken") or data.get("next_token")
             if not next_token or not batch:
                 break
+            time.sleep(0.15)
         return records
 
     def update_records(

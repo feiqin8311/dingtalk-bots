@@ -5,6 +5,7 @@ import argparse
 import fcntl
 import logging
 import os
+import random
 import re
 import sqlite3
 import threading
@@ -541,8 +542,12 @@ def run_appointment_daemon(*, dry_run: bool = False) -> None:
     boot_config = load_config_from_env()
     last_run_ymd = None if dry_run else _load_last_run_ymd(boot_config.state_dir)
     while True:
-        target = next_appointment_run_at(last_run_ymd=last_run_ymd)
-        sleep_sec = max(1.0, (target - datetime.now(tz=CST)).total_seconds())
+        now = datetime.now(tz=CST)
+        target = next_appointment_run_at(now, last_run_ymd=last_run_ymd)
+        sleep_sec = max(1.0, (target - now).total_seconds())
+        if target > now:
+            # 错开 17:30:00 整半点全局 API 洪峰，减少触发钉钉 QpsLimitForApi
+            sleep_sec += random.uniform(12.0, 25.0)
         logger.info(
             "next appointment run at %s (sleep %.0fs) last_ok=%s",
             target.isoformat(timespec="seconds"),
