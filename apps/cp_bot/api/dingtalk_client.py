@@ -197,6 +197,27 @@ class DingTalkNotifier:
         headers = {"x-acs-dingtalk-access-token": token}
         return _post_json(url, payload, headers=headers)
 
+    def send_user_markdown(
+        self,
+        user_id: str,
+        title: str,
+        text: str,
+        robot_code: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        robot_code = robot_code or self.robot_code
+        if not robot_code:
+            raise RuntimeError("缺少 ROBOT_CODE，无法发送单聊消息。")
+        token = self.get_access_token()
+        url = f"{self.api_base_url}/v1.0/robot/oToMessages/batchSend"
+        payload = {
+            "robotCode": robot_code,
+            "userIds": [user_id],
+            "msgKey": "sampleMarkdown",
+            "msgParam": json.dumps({"title": title, "text": text}, ensure_ascii=False),
+        }
+        headers = {"x-acs-dingtalk-access-token": token}
+        return _post_json(url, payload, headers=headers)
+
     def send_user_file(self, user_id: str, file_path: str, robot_code: Optional[str] = None) -> Dict[str, Any]:
         robot_code = robot_code or self.robot_code
         if not robot_code:

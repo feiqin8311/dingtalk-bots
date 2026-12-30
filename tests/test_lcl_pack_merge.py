@@ -354,6 +354,155 @@ class LclPackMergeTest(unittest.TestCase):
         self.assertAlmostEqual(float(result.loc[0, "单箱重量"]), 1683.0, places=2)
         self.assertGreater(float(result.loc[0, "单箱理论高"]), 0)
 
+    def test_hangzhou_kongqi_grouping_enforces_volume_limit(self):
+        invoice = pd.DataFrame(
+            {
+                "发货单号": ["SP261230007"] + [None] * 12,
+                "发货仓库（单据）": ["多仓库发货"] + [None] * 12,
+                "发货仓库（单据明细）": ["杭州虚拟仓"] * 13,
+                "品名": [
+                    "11/16inch浅孔英制硬质合金孔钻17mm",
+                    "硬质合金孔钻6件套",
+                    "浅孔硬质英制合金孔钻中心钻1件",
+                    "27mm浅孔英制硬质合金开孔器",
+                    "英制浅孔5mm硬质合金开孔器2-1/2\"",
+                    "54mm浅孔英制硬质合金开孔器",
+                    "硬质合金孔钻9件套",
+                    "35mm浅孔英制硬质合金开孔器 3pcs",
+                    "22mm浅孔英制硬质合金开孔器 3pcs",
+                    "25mm浅孔英制硬质合金开孔器 3pcs",
+                    "19mm浅孔英制硬质合金开孔器 3pcs",
+                    "29mm浅孔英制硬质合金开孔器 3pcs",
+                    "14mm浅孔英制硬质合金开孔器 3pcs",
+                ],
+                "SKU": [
+                    "804013", "804201", "804041", "804019", "804065", "804036",
+                    "80421002NA", "804074", "804071", "804072", "804070", "804073", "804069",
+                ],
+                "包装规格": [
+                    "3.50x11.50x5.00", "18.40x11.40x5.40", "5.00x0.60x0.60", "3.50x11.50x5.00",
+                    "6.50x6.50x7.00", "8.50x14.00x11.00", "26.00x13.00x6.00", "14.50x12.50x7.50",
+                    "12.50x10.50x6.00", "14.50x12.50x7.50", "12.50x10.50x6.00", "14.50x12.50x7.50",
+                    "12.50x10.50x6.00",
+                ],
+                "单品毛重": [108.0, 635.0, 14.0, 121.0, 383.0, 294.0, 1500.0, 480.0, 360.0, 400.0, 360.0, 420.0, 350.0],
+                "发货量": [5, 140, 50, 10, 10, 10, 35, 50, 50, 50, 50, 50, 50],
+            }
+        )
+        pack = pd.DataFrame(
+            {
+                "发货单号": ["SP261230007"] + [None] * 12,
+                "SKU": invoice["SKU"].tolist(),
+                "发货数量": invoice["发货量"].tolist(),
+                "单箱数量": [100, 20, 200, 100, 48, 70, 7, 24, 48, 24, 24, 24, 48],
+                "箱数": [1, 7, 1, 1, 1, 1, 5, 3, 2, 3, 3, 3, 2],
+                "箱子毛重（kg）": [12.3, 13.2, 3.8, 13.75, 19.2, 21.29, 11.5, 12.8, 18.6, 10.8, 18.6, 11.3, 18.1],
+                "箱子长度（cm）": [29, 38, 30, 29, 38, 42, 45, 46, 46, 46, 46, 46, 46],
+                "箱子宽度（cm）": [38, 29, 29.5, 38, 32, 35, 35, 32, 32, 32, 32, 32, 32],
+                "箱子高度（cm）": [31, 32, 21, 31, 30, 35, 32, 32, 32, 32, 32, 32, 32],
+                "CBM（m³）-箱子": [0.03, 0.04, 0.02, 0.03, 0.04, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05],
+                "总重量（kg）-箱子": [12.3, 92.4, 3.8, 13.75, 19.2, 21.29, 57.5, 38.4, 37.2, 32.4, 55.8, 33.9, 36.2],
+            }
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "hz_kongqi.xlsx"
+            with pd.ExcelWriter(path) as writer:
+                invoice.to_excel(writer, sheet_name="发货单详情", index=False)
+                pack.to_excel(writer, sheet_name="装箱信息", index=False)
+
+            processor = PackingBoxProcessor(str(path), str(Path(tmp) / "out.xlsx"))
+            result = processor.process()
+
+        lcl_rows = result[result["是否拼箱"] == "拼箱"].copy()
+        lcl_rows["计算体积"] = lcl_rows["单箱理论长"] * lcl_rows["单箱理论宽"] * lcl_rows["单箱理论高"]
+        self.assertTrue((lcl_rows["计算体积"] <= 50000 + 1e-6).all())
+        self.assertEqual(int(result["发货数量"].sum()), int(invoice["发货量"].sum()))
+
+    def test_volume_limit_only_applies_to_hangzhou_groups_with_kongqi(self):
+        processor = PackingBoxProcessor("in.xlsx", "out.xlsx")
+
+        # 1) 非杭州虚拟仓但品名含开孔器：不受 50000 体积限制，可合并到同一组
+        liangpin_df = pd.DataFrame(
+            [
+                {"SKU": "A", "发货仓库（单据）": "良品仓", "品名": "开孔器A", "单份总重量": 6000.0, "单份体积": 30000.0},
+                {"SKU": "B", "发货仓库（单据）": "良品仓", "品名": "开孔器B", "单份总重量": 6000.0, "单份体积": 30000.0},
+            ]
+        )
+        groups_lp = processor.group_skus_by_weight(liangpin_df, 11500, 18000)
+        self.assertEqual(len(groups_lp), 1)
+
+        # 2) 杭州虚拟仓但不含开孔器：不受 50000 体积限制，可合并到同一组
+        hz_non_kq_df = pd.DataFrame(
+            [
+                {"SKU": "C", "发货仓库（单据）": "杭州虚拟仓", "品名": "旋转锉C", "单份总重量": 6000.0, "单份体积": 30000.0},
+                {"SKU": "D", "发货仓库（单据）": "杭州虚拟仓", "品名": "旋转锉D", "单份总重量": 6000.0, "单份体积": 30000.0},
+            ]
+        )
+        groups_hz_non_kq = processor.group_skus_by_weight(hz_non_kq_df, 11500, 18000)
+        self.assertEqual(len(groups_hz_non_kq), 1)
+
+        # 3) 杭州虚拟仓非开孔器与开孔器混拼后若超过 50000，不允许混进同一组
+        hz_mixed_df = pd.DataFrame(
+            [
+                {"SKU": "E", "发货仓库（单据）": "杭州虚拟仓", "品名": "中心钻E", "单份总重量": 6000.0, "单份体积": 30000.0},
+                {"SKU": "F", "发货仓库（单据）": "杭州虚拟仓", "品名": "开孔器F", "单份总重量": 6000.0, "单份体积": 25000.0},
+            ]
+        )
+        groups_hz_mixed = processor.group_skus_by_weight(hz_mixed_df, 11500, 18000)
+        self.assertEqual(len(groups_hz_mixed), 2)
+
+    def test_merge_tail_with_non_packing_respects_hangzhou_kongqi_volume(self):
+        processor = PackingBoxProcessor("in.xlsx", "out.xlsx")
+        tail_sku = {
+            "SKU": "KQ_TAIL",
+            "发货仓库（单据）": "杭州虚拟仓",
+            "品名": "35mm开孔器",
+            "发货数量": 25,
+            "箱数": 5,
+            "单品毛重（g）": 1000.0,
+            "箱子毛重（kg）": 5.0,
+            "单箱数量": 5,
+            "总体积（m³）-箱子": 0.035,
+            "单份数量": 5,
+            "单份总重量": 5000.0,
+            "单份体积": 35000.0,
+        }
+        groups = [("第1组", [tail_sku], 5000.0)]
+        invoice_df = pd.DataFrame(
+            [
+                {
+                    "SKU": "NP_BIG_VOL",
+                    "发货仓库（单据）": "杭州虚拟仓",
+                    "品名": "大体积配件",
+                    "是否拼箱": "不拼箱",
+                    "发货数量": 10,
+                    "箱数": 5,
+                    "单品毛重（g）": 600.0,
+                    "箱子毛重（kg）": 1.2,
+                    "单箱数量": 2,
+                    "总体积（m³）-箱子": 0.005,  # 5箱合计 25000 cm³ -> 35000 + 25000 > 50000
+                },
+                {
+                    "SKU": "NP_FIT",
+                    "发货仓库（单据）": "杭州虚拟仓",
+                    "品名": "小体积配件",
+                    "是否拼箱": "不拼箱",
+                    "发货数量": 10,
+                    "箱数": 5,
+                    "单品毛重（g）": 600.0,
+                    "箱子毛重（kg）": 1.2,
+                    "单箱数量": 2,
+                    "总体积（m³）-箱子": 0.002,  # 5箱合计 10000 cm³ -> 35000 + 10000 <= 50000
+                },
+            ]
+        )
+
+        new_groups, remaining_df = processor.merge_tail_with_non_packing(invoice_df, groups)
+        merged_skus = [s["SKU"] for s in new_groups[0][1]]
+        self.assertEqual(merged_skus, ["KQ_TAIL", "NP_FIT"])
+        self.assertEqual(remaining_df["SKU"].tolist(), ["NP_BIG_VOL"])
+
 
 def _write_sta_packaging_stub(path: Path, *, sheet_name: str, skus: list[tuple[str, int]], labels: tuple[str, ...]) -> None:
     wb = Workbook()
