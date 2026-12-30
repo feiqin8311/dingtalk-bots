@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -21,6 +22,7 @@ APP_DIR = Path(__file__).resolve().parent
 
 import os
 
+from apps.track_notify.appointment_notify import run_appointment_daemon
 from apps.track_notify.dedup_store import TrackStateStore
 from apps.track_notify.milestones import match_milestone
 from apps.track_notify.pingyi_client import PingyiClient
@@ -161,6 +163,12 @@ def run_daemon(*, dry_run: bool = False) -> None:
         dry_run,
     )
     boot_config = load_config_from_env()
+    threading.Thread(
+        target=run_appointment_daemon,
+        kwargs={"dry_run": dry_run},
+        name="pingyi-appointment",
+        daemon=True,
+    ).start()
     last_run_ymd = None if dry_run else _load_last_run_ymd(boot_config.state_dir)
     while True:
         target = _next_run_at(last_run_ymd=last_run_ymd)

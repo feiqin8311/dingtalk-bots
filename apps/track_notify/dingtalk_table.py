@@ -41,9 +41,12 @@ class TableRow:
     delivered_at: date | None
     shipped_at: date | None = None  # 发货时间：钉钉毫秒时间戳 → date
     actual_sail_at: date | None = None  # 实际开船：钉钉毫秒时间戳 → date
+    actual_arrived_at: date | None = None  # 实际到港时间：钉钉毫秒时间戳 → date
     owners: list[dict[str, str]] = field(default_factory=list)
     channel: str = ""
     site: str = ""
+    has_actual_arrived: bool = False  # 兼容非时间戳文本填写的实际到港时间
+    has_delivered: bool = False  # 兼容非时间戳文本填写的实际送仓时间
 
     @property
     def owner_names(self) -> str:
@@ -245,6 +248,45 @@ class DingTalkNotableClient:
             updated_ids.extend(str(i) for i in ids)
         return updated_ids
 
+    def _raw_to_row(self, raw: dict[str, Any]) -> TableRow:
+        fields = raw.get("fields") or {}
+        eta = _ts_to_date(fields.get("预计船期"))
+        delivered_raw = fields.get("实际送仓时间")
+        delivered = _ts_to_date(delivered_raw)
+        arrived_raw = fields.get("实际到港时间")
+        arrived = _ts_to_date(arrived_raw)
+        return TableRow(
+            record_id=str(raw.get("id") or ""),
+            invoice_no=_field_text(fields.get("发票号")),
+            brand=_field_text(fields.get("品牌")),
+            country=_field_text(fields.get("国家")),
+            carrier=_field_text(fields.get("货代公司")),
+            fba_codes=_split_codes(fields.get("FBA编码")),
+            logistics_nos=_split_codes(fields.get("物流编号")),
+            eta_date=eta,
+            delivered_at=delivered,
+            shipped_at=_ts_to_date(fields.get("发货时间")),
+            actual_sail_at=_ts_to_date(fields.get("实际开船")),
+            actual_arrived_at=arrived,
+            owners=_owners(fields.get("负责人")),
+            channel=_field_text(fields.get("出运渠道")),
+            site=_field_text(fields.get("站点")),
+            has_actual_arrived=arrived is not None or bool(_field_text(arrived_raw)),
+            has_delivered=delivered is not None or bool(_field_text(delivered_raw)),
+        )
+
+    def iter_all_rows(
+        self,
+        doc_key: str,
+        sheet_id: str,
+        view_id: str = "",
+    ) -> list[TableRow]:
+        """读取全部记录并转为 TableRow，不做业务筛选。"""
+        return [
+            self._raw_to_row(raw)
+            for raw in self.list_all_records(doc_key, sheet_id, view_id)
+        ]
+
     def iter_candidate_rows(
         self,
         doc_key: str,
@@ -270,39 +312,15 @@ class DingTalkNotableClient:
             if not keywords and carrier_keyword:
                 keywords = (carrier_keyword,)
         rows: list[TableRow] = []
-        for raw in self.list_all_records(doc_key, sheet_id, view_id):
-            fields = raw.get("fields") or {}
-            carrier = _field_text(fields.get("货代公司"))
-            if keywords and not any(k in carrier for k in keywords):
+        for row in self.iter_all_rows(doc_key, sheet_id, view_id):
+            if keywords and not any(k in row.carrier for k in keywords):
                 continue
-            # 发货时间：API 为毫秒时间戳，如 1779033600000 → 2026-05-18
-            shipped = _ts_to_date(fields.get("发货时间"))
             if ship_year is not None:
-                if shipped is None or shipped.year != ship_year:
+                if row.shipped_at is None or row.shipped_at.year != ship_year:
                     continue
-            eta = _ts_to_date(fields.get("预计船期"))
-            delivered = _ts_to_date(fields.get("实际送仓时间"))
-            actual_sail = _ts_to_date(fields.get("实际开船"))
-            if delivered is not None:
+            if row.delivered_at is not None:
                 continue
-            if eta is not None and eta > today:
+            if row.eta_date is not None and row.eta_date > today:
                 continue
-            rows.append(
-                TableRow(
-                    record_id=str(raw.get("id") or ""),
-                    invoice_no=_field_text(fields.get("发票号")),
-                    brand=_field_text(fields.get("品牌")),
-                    country=_field_text(fields.get("国家")),
-                    carrier=carrier,
-                    fba_codes=_split_codes(fields.get("FBA编码")),
-                    logistics_nos=_split_codes(fields.get("物流编号")),
-                    eta_date=eta,
-                    delivered_at=delivered,
-                    shipped_at=shipped,
-                    actual_sail_at=actual_sail,
-                    owners=_owners(fields.get("负责人")),
-                    channel=_field_text(fields.get("出运渠道")),
-                    site=_field_text(fields.get("站点")),
-                )
-            )
+            rows.append(row)
         return rows
