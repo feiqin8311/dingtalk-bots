@@ -63,6 +63,70 @@ class DingTalkRequestRetryTests(unittest.TestCase):
                     client._request("POST", "https://example.test/x", {}, auth=False)
         self.assertIn("after 2 tries", str(ctx.exception))
 
+    def test_request_retries_403_qps_limit_then_ok(self):
+        import io
+        import urllib.error
+        from unittest.mock import MagicMock, patch
+
+        from apps.track_notify.dingtalk_table import DingTalkNotableClient
+
+        client = DingTalkNotableClient(
+            "k",
+            "s",
+            operator_union_id="op",
+            max_retries=3,
+            timeout_sec=1,
+        )
+        qps_err = urllib.error.HTTPError(
+            "https://example.test/x",
+            403,
+            "Forbidden",
+            {},
+            io.BytesIO(
+                b'{"code":"Forbidden.AccessDenied.QpsLimitForApi","message":"too many requests"}'
+            ),
+        )
+        ok_resp = MagicMock()
+        ok_resp.read.return_value = b'{"records":[]}'
+        ok_resp.__enter__.return_value = ok_resp
+        ok_resp.__exit__.return_value = False
+
+        with patch("apps.track_notify.dingtalk_table.urllib.request.urlopen", side_effect=[qps_err, ok_resp]) as m:
+            with patch("apps.track_notify.dingtalk_table.time.sleep") as mock_sleep:
+                data = client._request("POST", "https://example.test/x", {}, auth=False)
+        self.assertEqual(data, {"records": []})
+        self.assertEqual(m.call_count, 2)
+        mock_sleep.assert_called_once()
+
+    def test_request_does_not_retry_non_qps_403(self):
+        import io
+        import urllib.error
+        from unittest.mock import patch
+
+        from apps.track_notify.dingtalk_table import DingTalkNotableClient
+
+        client = DingTalkNotableClient(
+            "k",
+            "s",
+            operator_union_id="op",
+            max_retries=3,
+            timeout_sec=1,
+        )
+        perm_err = urllib.error.HTTPError(
+            "https://example.test/x",
+            403,
+            "Forbidden",
+            {},
+            io.BytesIO(b'{"code":"Forbidden.AccessDenied.NoPermission","message":"denied"}'),
+        )
+        with patch("apps.track_notify.dingtalk_table.urllib.request.urlopen", side_effect=perm_err) as m:
+            with patch("apps.track_notify.dingtalk_table.time.sleep") as mock_sleep:
+                with self.assertRaises(RuntimeError) as ctx:
+                    client._request("POST", "https://example.test/x", {}, auth=False)
+        self.assertIn("403", str(ctx.exception))
+        self.assertEqual(m.call_count, 1)
+        mock_sleep.assert_not_called()
+
 
 def _ms(d: date) -> int:
     return int(datetime(d.year, d.month, d.day, tzinfo=CST).timestamp() * 1000)
