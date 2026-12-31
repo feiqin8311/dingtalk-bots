@@ -15,6 +15,7 @@ from apps.track_notify.pingyi_client import TrackEvent, TrackShipment
 DEFAULT_BASE_URL = "https://www.szaaf.com"
 TOKEN_PATH = "/v1/user/oauth/token"
 TRACK_PATH = "/v1/track/aafOrderTrack/getTrackInfo"
+ORDER_INFO_PATH = "/v1/order/aafOrder/queryOrderInfoByOrderNo"
 # 文档公开的应用凭证；账号用 MEITONG_USERNAME / MEITONG_PASSWORD
 DEFAULT_CLIENT_ID = "aaf"
 DEFAULT_CLIENT_SECRET = "aaf88888888"
@@ -84,11 +85,31 @@ class MeitongClient:
             events=events,
         )
 
+    def get_order_info(self, order_no: str) -> dict[str, Any] | None:
+        """按系统订单号或客户订单号查询订单详情（含 fileList 附件清单）。"""
+        order_no = (order_no or "").strip()
+        if not order_no:
+            raise ValueError("order_no required")
+        body = self._get_json(ORDER_INFO_PATH, {"orderNo": order_no})
+        if not body.get("success") or int(body.get("code") or 0) != 200:
+            msg = str(body.get("message") or body)
+            if any(m in msg for m in _NO_ORDER_MARKERS):
+                return None
+            raise RuntimeError(f"queryOrderInfoByOrderNo failed: {msg}")
+        data = body.get("data")
+        return data if isinstance(data, dict) else None
+
     def _get_track_body(self, order_no: str, *, allow_refresh: bool) -> dict[str, Any]:
-        url = (
-            f"{self.base_url}{TRACK_PATH}?"
-            + urllib.parse.urlencode({"orderNo": order_no})
-        )
+        return self._get_json(TRACK_PATH, {"orderNo": order_no}, allow_refresh=allow_refresh)
+
+    def _get_json(
+        self,
+        path: str,
+        params: dict[str, str],
+        *,
+        allow_refresh: bool = True,
+    ) -> dict[str, Any]:
+        url = f"{self.base_url}{path}?{urllib.parse.urlencode(params)}"
         token = self._ensure_token()
         req = urllib.request.Request(
             url,
@@ -103,7 +124,7 @@ class MeitongClient:
         except RuntimeError as exc:
             if allow_refresh and "HTTP 401" in str(exc):
                 self._invalidate_token()
-                return self._get_track_body(order_no, allow_refresh=False)
+                return self._get_json(path, params, allow_refresh=False)
             raise
         if not raw:
             return {}

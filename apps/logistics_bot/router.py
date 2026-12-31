@@ -16,7 +16,7 @@ from apps.logistics_bot.settings import ROOT_DIR, LogisticsBotConfig
 
 # branch selection must survive process restart (was pure memory → menu after upload)
 _BRANCH_STATE_PATH = ROOT_DIR / "apps" / "logistics_bot" / ".state" / "selected_branch.json"
-_VALID_BRANCHES = frozenset({"cp", "split", "pinxiang", "lcl", "fba"})
+_VALID_BRANCHES = frozenset({"cp", "split", "pinxiang", "lcl", "fba", "tax"})
 
 
 from apps.cp_bot.handler import ShipmentQueryHandler
@@ -26,6 +26,7 @@ from apps.split_bot.Bot.runtime import collect_download_codes
 from apps.split_bot.Utils.dingtalk_api import get_token, send_robot_private_text_message
 from apps.lcl_bot.handlers import WorkflowBotHandler as LclBotHandler
 from apps.fba_label_bot.handler import FbaLabelBotHandler
+from apps.tax_bill_bot.handler import TaxBillBotHandler
 from shared.call_log import ProjectCallLogStore
 
 
@@ -35,6 +36,7 @@ RouteName = Literal[
     "pinxiang",
     "lcl",
     "fba",
+    "tax",
     "help",
     "reset",
     "select_cp",
@@ -42,6 +44,7 @@ RouteName = Literal[
     "select_pinxiang",
     "select_lcl",
     "select_fba",
+    "select_tax",
 ]
 
 HELP_TEXT = """物流部机器人
@@ -52,8 +55,9 @@ HELP_TEXT = """物流部机器人
 3. 不分仓拼箱
 4. 分仓拼箱
 5. FBA 箱唛清理
+6. 税单下载
 
-回复【1】～【5】进入对应业务
+回复【1】～【6】进入对应业务
 回复【重置】➡️ 放弃本次并重新选择业务
 """
 
@@ -99,6 +103,14 @@ FBA_SELECTED_TEXT = """已进入：5. FBA 箱唛清理
 回复【重置】➡️ 放弃本次并重新选择业务
 """
 
+TAX_SELECTED_TEXT = """已进入：6. 税单下载
+
+请发送物流单号（支持美通、堡森），可一次发送多个（空格或换行分隔）。
+机器人会自动查询并逐个回传税单/订单附件文件。
+
+回复【重置】➡️ 放弃本次并重新选择业务
+"""
+
 RESET_TEXT = """已重置当前选择。
 
 请选择要办理的业务：
@@ -107,6 +119,7 @@ RESET_TEXT = """已重置当前选择。
 3. 不分仓拼箱
 4. 分仓拼箱
 5. FBA 箱唛清理
+6. 税单下载
 
 回复【重置】➡️ 放弃本次并重新选择业务
 """
@@ -128,6 +141,7 @@ class LogisticsRouter(dingtalk_stream.ChatbotHandler):
         self.pinxiang_handler = PinxiangBotHandler(logger=logger, config=config)
         self.lcl_handler = LclBotHandler(logger=logger, config_obj=config)
         self.fba_handler = FbaLabelBotHandler(logger=logger, config=config)
+        self.tax_handler = TaxBillBotHandler(logger=logger, config=config)
         self.pinxiang_handler.peer_promoter = self.lcl_handler
         self.lcl_handler.peer_promoter = self.pinxiang_handler
         self._branch_lock = threading.Lock()
@@ -147,6 +161,8 @@ class LogisticsRouter(dingtalk_stream.ChatbotHandler):
             self.lcl_handler.dingtalk_client = self.dingtalk_client
         if getattr(self.fba_handler, "dingtalk_client", None) is None:
             self.fba_handler.dingtalk_client = self.dingtalk_client
+        if getattr(self.tax_handler, "dingtalk_client", None) is None:
+            self.tax_handler.dingtalk_client = self.dingtalk_client
         user_id = self._extract_user_id(callback.data)
         route = self._route(callback.data, user_id=user_id)
         self.logger.info("logistics router selected route=%s", route)
@@ -186,6 +202,10 @@ class LogisticsRouter(dingtalk_stream.ChatbotHandler):
             self._set_branch(user_id, "fba")
             await self._send_text(callback.data, FBA_SELECTED_TEXT)
             return AckMessage.STATUS_OK, "SELECT_FBA"
+        if route == "select_tax":
+            self._set_branch(user_id, "tax")
+            await self._send_text(callback.data, TAX_SELECTED_TEXT)
+            return AckMessage.STATUS_OK, "SELECT_TAX"
         if route == "cp":
             return await self.cp_handler.process(callback)
         if route == "split":
@@ -201,6 +221,8 @@ class LogisticsRouter(dingtalk_stream.ChatbotHandler):
             return await self.lcl_handler.process(callback)
         if route == "fba":
             return await self.fba_handler.process(callback)
+        if route == "tax":
+            return await self.tax_handler.process(callback)
         await self._send_text(callback.data, HELP_TEXT)
         return AckMessage.STATUS_OK, "HELP"
 
@@ -267,7 +289,7 @@ class LogisticsRouter(dingtalk_stream.ChatbotHandler):
     def _log_route_event(self, payload: dict, *, route: RouteName, user_id: str) -> None:
         if self._call_log is None:
             return
-        if route in {"reset", "select_cp", "select_split", "select_pinxiang", "select_lcl", "select_fba", "help"}:
+        if route in {"reset", "select_cp", "select_split", "select_pinxiang", "select_lcl", "select_fba", "select_tax", "help"}:
             return
         text = self._extract_text(payload)
         normalized = self._normalize_command(text)
@@ -323,8 +345,10 @@ class LogisticsRouter(dingtalk_stream.ChatbotHandler):
             return "select_lcl"
         if self._is_menu_choice(normalized, "5"):
             return "select_fba"
-        if selected == "fba":
-            return "fba"
+        if self._is_menu_choice(normalized, "6"):
+            return "select_tax"
+        if selected in {"fba", "tax"}:
+            return selected
         if selected in {"cp", "split"}:
             if collect_download_codes(payload):
                 return "split"

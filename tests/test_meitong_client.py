@@ -85,3 +85,19 @@ class MeitongClientTests(unittest.TestCase):
 
         with patch("apps.track_notify.meitong_client.urllib.request.urlopen", side_effect=fake_urlopen):
             self.assertIsNone(client.get_track("FBA15M0LXDZM"))
+
+    def test_get_order_info_and_missing(self):
+        client = self._client()
+        ok_payload = {
+            "success": True,
+            "code": 200,
+            "data": {"orderNo": "SHZK2608079178", "fileList": [{"fileName": "tax.pdf", "busChildType": "tax_bill"}]},
+        }
+        with patch("apps.track_notify.meitong_client.urllib.request.urlopen", return_value=FakeResponse(ok_payload)):
+            info = client.get_order_info("SHZK2608079178")
+        assert info is not None
+        self.assertEqual(info["orderNo"], "SHZK2608079178")
+
+        missing_payload = {"success": False, "code": 500, "message": "订单号不存在", "data": None}
+        with patch("apps.track_notify.meitong_client.urllib.request.urlopen", return_value=FakeResponse(missing_payload)):
+            self.assertIsNone(client.get_order_info("NOPE"))
