@@ -19,7 +19,14 @@ from apps.logistics_bot import router
 class LogisticsRouterTests(unittest.TestCase):
     def setUp(self) -> None:
         self.module = router
-        for name in ("ShipmentQueryHandler", "PdfSplitBotHandler", "PinxiangBotHandler", "LclBotHandler", "FbaLabelBotHandler"):
+        for name in (
+            "ShipmentQueryHandler",
+            "PdfSplitBotHandler",
+            "PinxiangBotHandler",
+            "LclBotHandler",
+            "FbaLabelBotHandler",
+            "TaxBillBotHandler",
+        ):
             patcher = patch.object(router, name)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -56,6 +63,14 @@ class LogisticsRouterTests(unittest.TestCase):
 
     def test_menu_choice_selects_fba_branch(self):
         self.assertEqual(self.router._route({"text": {"content": "5"}}, user_id="u1"), "select_fba")
+
+    def test_menu_choice_selects_tax_branch(self):
+        self.assertEqual(self.router._route({"text": {"content": "6"}}, user_id="u1"), "select_tax")
+
+    def test_tax_branch_keeps_order_numbers_and_can_switch(self):
+        self.router._set_branch("u1", "tax")
+        self.assertEqual(self.router._route({"text": {"content": "SHZK2608079178"}}, user_id="u1"), "tax")
+        self.assertEqual(self.router._route({"text": {"content": "1"}}, user_id="u1"), "select_cp")
 
     def test_fba_branch_keeps_pdf_uploads(self):
         self.router._set_branch("u1", "fba")
